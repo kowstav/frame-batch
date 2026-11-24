@@ -1,0 +1,66 @@
+name: slices
+
+# Public runner. Everything it touches is encrypted: the input bundle (a release asset) and the output clips.
+# Started only by the owner (workflow_dispatch); no pull_request triggers, so no fork can reach the KEY secret.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag holding bundle.bin"
+        required: true
+      slices:
+        description: 'JSON list, e.g. [{"i":0,"a":0,"b":1799}]'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  slice:
+    strategy:
+      fail-fast: false
+      matrix:
+        s: ${{ fromJSON(inputs.slices) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq ffmpeg fonts-noto-color-emoji libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+            libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 \
+            libasound2t64 >/dev/null
+
+      - name: Fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.KEY }}
+        run: |
+          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p bundle.bin
+          printf '%s' "$KEY" > "$RUNNER_TEMP/k"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$RUNNER_TEMP/k" -in bundle.bin | tar -xzf -
+          rm bundle.bin
+          (cd w/ep/edit/remotion && npm install --no-audit --no-fund --loglevel=error >/dev/null)
+
+      - name: Render
+        run: SLICE_LOG="$RUNNER_TEMP/slice.log" bash w/render/render_slice.sh w/ep ${{ matrix.s.a }} ${{ matrix.s.b }} "$RUNNER_TEMP/out.mp4"
+
+      - name: Seal
+        if: always()
+        run: |
+          mkdir -p sealed
+          [ -f "$RUNNER_TEMP/out.mp4" ] && openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" -in "$RUNNER_TEMP/out.mp4" -out sealed/s.bin || true
+          [ -f "$RUNNER_TEMP/slice.log" ] && openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" -in "$RUNNER_TEMP/slice.log" -out sealed/log.bin || true
+          rm -f "$RUNNER_TEMP/k"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s${{ matrix.s.i }}
+          path: sealed/
+          retention-days: 1
+          compression-level: 0
