@@ -1,0 +1,188 @@
+name: episode
+
+# Public runner, one dispatch per render (past_vid, 13 Dec 2026). Everything it touches is encrypted: the input bundle
+# (a release asset) and every output (the finished film, its measurements and the QC sheets).
+# prep: decrypt, gates + motion preflight, split into slices.  render: one job per slice.  assemble: join with the mix,
+# encode once, measure (frames, loudness, true peak, mono, black frames) and draw the QC sheets, then seal.
+# Started only by the owner (workflow_dispatch); no pull_request triggers, so no fork can reach the KEY secret.
+# Local side: skills/past_vid/kit/cloud_render.sh (bundle, release, dispatch, watch, fetch, decrypt, print).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag holding bundle.bin"
+        required: true
+      slice_frames:
+        description: "Frames per slice"
+        default: "1200"
+      preflight:
+        description: "run | skip (skip only when the scenes have not changed since a clean preflight)"
+        default: "run"
+      only:
+        description: 'Optional JSON list of slice indexes to render again, e.g. [3,7] (assemble is skipped)'
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  HF: hyperframes@0.9.77
+
+jobs:
+  prep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      slices: ${{ steps.split.outputs.slices }}
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Tools
+        run: |
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq ffmpeg fonts-noto-color-emoji libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+            libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2t64 >/dev/null
+      - name: Fetch
+        env: { GH_TOKEN: "${{ github.token }}", KEY: "${{ secrets.KEY }}" }
+        run: |
+          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p bundle.bin
+          printf '%s' "$KEY" > "$RUNNER_TEMP/k"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$RUNNER_TEMP/k" -in bundle.bin | tar -xzf -
+          rm bundle.bin
+      - name: Gates and preflight
+        run: |
+          (cd w/ep/scenes && npx --yes $HF lint >/dev/null 2>&1 || true)   # installs chrome-headless-shell for the preflight
+          PREFLIGHT="${{ inputs.preflight }}" bash w/skills/past_vid/kit/prepare.sh w/ep 2>&1 | tee "$RUNNER_TEMP/prep.txt"
+          cp w/ep/plan/preflight.txt "$RUNNER_TEMP/" 2>/dev/null || true
+      - name: Split
+        id: split
+        run: |
+          N=$(node -e "console.log(Math.round(require('./w/ep/edit/remotion/src/evidence.json').duration*30))")
+          F=$(node -e "const f='./w/ep/audio/subscribe/insert.json';console.log(require('fs').existsSync(f)?require(f).insert_frame:0)")
+          # with a subscribe insert, a slice edge falls exactly on its frame so assembly can splice it in between slices
+          node -e '
+            const N = +process.argv[1], per = +process.argv[2], only = process.argv[3] ? JSON.parse(process.argv[3]) : null, F = +process.argv[4];
+            const parts = F > 0 && F < N ? [[0, F], [F, N]] : [[0, N]], out = [];
+            const k0 = Math.max(1, Math.min(20, Math.ceil(N / per)));
+            let i = 0;
+            for (const [p0, p1] of parts) {
+              const L = p1 - p0, k = Math.max(1, Math.round(k0 * L / N)), step = Math.ceil(L / k);
+              for (let j = 0; j < k; j++, i++) { const a = p0 + j * step, b = Math.min(p1 - 1, a + step - 1); if (a <= b && (!only || only.includes(i))) out.push({ i, a, b }); }
+            }
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "slices=" + JSON.stringify(out) + "\n");
+            console.log(N, "frames, insert at", F, "->", JSON.stringify(out));' "$N" "${{ inputs.slice_frames }}" '${{ inputs.only }}' "$F"
+      - name: Seal prep report
+        if: always()
+        run: |
+          mkdir -p sealed
+          tar -C "$RUNNER_TEMP" -czf - prep.txt $( [ -f "$RUNNER_TEMP/preflight.txt" ] && echo preflight.txt ) 2>/dev/null \
+            | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" -out sealed/prep.bin || true
+          rm -f "$RUNNER_TEMP/k"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: prep, path: sealed/, retention-days: 2, compression-level: 0 }
+
+  render:
+    needs: prep
+    strategy:
+      fail-fast: false
+      matrix:
+        s: ${{ fromJSON(needs.prep.outputs.slices) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Tools
+        run: |
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq ffmpeg fonts-noto-color-emoji libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+            libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2t64 >/dev/null
+      - name: Fetch
+        env: { GH_TOKEN: "${{ github.token }}", KEY: "${{ secrets.KEY }}" }
+        run: |
+          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p bundle.bin
+          printf '%s' "$KEY" > "$RUNNER_TEMP/k"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$RUNNER_TEMP/k" -in bundle.bin | tar -xzf -
+          rm bundle.bin
+          for i in 1 2 3; do (cd w/ep/edit/remotion && npm install --no-audit --no-fund --loglevel=error >/dev/null) && break; echo "npm retry $i"; sleep 20; done
+          (cd w/ep && node edit/gen_index.mjs)
+      - name: Render
+        run: SLICE_LOG="$RUNNER_TEMP/slice.log" bash w/render/render_slice.sh w/ep ${{ matrix.s.a }} ${{ matrix.s.b }} "$RUNNER_TEMP/out.mp4"
+      - name: Seal
+        if: always()
+        run: |
+          mkdir -p sealed
+          [ -f "$RUNNER_TEMP/out.mp4" ] && openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" -in "$RUNNER_TEMP/out.mp4" -out sealed/s.bin || true
+          [ -f "$RUNNER_TEMP/slice.log" ] && tail -60 "$RUNNER_TEMP/slice.log" | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" -out sealed/log.bin || true
+          rm -f "$RUNNER_TEMP/k"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "s${{ matrix.s.i }}", path: sealed/, retention-days: 2, compression-level: 0 }
+
+  assemble:
+    needs: [prep, render]
+    if: ${{ inputs.only == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Tools
+        run: sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq ffmpeg >/dev/null
+      - name: Fetch
+        env: { GH_TOKEN: "${{ github.token }}", KEY: "${{ secrets.KEY }}" }
+        run: |
+          gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p bundle.bin
+          printf '%s' "$KEY" > "$RUNNER_TEMP/k"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$RUNNER_TEMP/k" -in bundle.bin | tar -xzf -
+          rm bundle.bin
+          (cd w/ep && node edit/gen_index.mjs)
+      - uses: actions/download-artifact@v4
+        with: { pattern: "s*", path: sealed }
+      - name: Assemble, measure, QC sheets
+        run: |
+          mkdir -p sl out
+          for d in sealed/s*; do
+            i=$(basename "$d" | tr -dc '0-9')
+            [ -f "$d/s.bin" ] || { echo "ABORT: slice $i has no video"; exit 4; }
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$RUNNER_TEMP/k" -in "$d/s.bin" -out "sl/slice_$(printf %02d "$i").mp4"
+          done
+          LIST=$(ls sl/slice_*.mp4 | sort)
+          if [ -f w/ep/audio/subscribe/insert.json ]; then
+            # the subscribe request: rendered over the last frame before it, spliced in at the slice edge on its frame
+            F=$(node -e "console.log(require('./w/ep/audio/subscribe/insert.json').insert_frame)")
+            for i in 1 2 3; do (cd w/ep/edit/remotion && npm install --no-audit --no-fund --loglevel=error >/dev/null) && break; sleep 20; done
+            C=0; PRE=""; POST=""
+            for s in $LIST; do
+              n=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$s" | tr -d ',\r ')
+              if [ "$C" -lt "$F" ]; then PRE="$PRE $s"; LAST="$s"; LN=$n; else POST="$POST $s"; fi; C=$(( C + n ))
+            done
+            ffmpeg -v error -y -i "$LAST" -vf "select=eq(n\,$(( LN - 1 ))),scale=in_range=tv:out_range=pc,format=rgb24" -frames:v 1 w/ep/edit/remotion/public/sub_bg.png
+            (cd w/ep/edit/remotion && npx remotion render src/index.ts Subscribe ../../../../sl/insert_subscribe.mp4 --codec h264 --crf 14 --muted --timeout=120000 2>&1 | tail -3)
+            LIST="$PRE sl/insert_subscribe.mp4 $POST"
+          fi
+          bash w/render/assemble.sh w/ep out/final.mp4 $LIST 2>&1 | grep -v "^frame=" | tail -40 > out/report.txt
+          cat out/report.txt
+          # one compact sheet set: the middle frame of every shot, 8 x 8 per sheet, in cut order (plan/cuts.txt)
+          mkdir -p qc && n=0; mapfile -t R < w/ep/plan/cuts.txt
+          if [ -f w/ep/audio/subscribe/insert.json ]; then   # cut times are on the clock without the insert
+            INS_S=$(node -e "console.log(require('./w/ep/audio/subscribe/insert.json').insert_s)"); INS_D=$(node -e "console.log(require('./w/ep/audio/subscribe/insert.json').seconds)")
+          fi
+          D=$(ffprobe -v error -show_entries format=duration -of csv=p=0 out/final.mp4)
+          for i in "${!R[@]}"; do
+            read -r a id <<< "${R[$i]}"; if [ $((i + 1)) -lt ${#R[@]} ]; then read -r b _ <<< "${R[$((i + 1))]}"; else b=$D; fi
+            n=$((n + 1)); m=$(awk -v a="$a" -v b="$b" -v t="${INS_S:-1e9}" -v d="${INS_D:-0}" 'BEGIN{m=(a+b)/2; if (m >= t) m += d; printf "%.3f", m}')
+            ffmpeg -v error -ss "$m" -i out/final.mp4 -frames:v 1 -vf "scale=240:-2" "qc/f_$(printf %04d $n).png"
+            echo "$n $a $id" >> out/qc_index.txt
+          done
+          ffmpeg -v error -framerate 1 -i qc/f_%04d.png -vf "tile=8x8:padding=4:color=0x202020" -q:v 3 out/qc_mid_%02d.jpg
+          sha256sum out/final.mp4 >> out/report.txt
+      - name: Seal
+        run: |
+          mkdir -p sealed_out
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" -in out/final.mp4 -out sealed_out/final.bin
+          tar -C out -czf - report.txt qc_index.txt $(cd out && ls qc_mid_*.jpg) | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$RUNNER_TEMP/k" -out sealed_out/report.bin
+          rm -f "$RUNNER_TEMP/k"
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: sealed_out/, retention-days: 2, compression-level: 0 }
